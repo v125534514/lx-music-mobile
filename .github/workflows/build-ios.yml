@@ -1,0 +1,59 @@
+name: Build LX Music iOS IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15          # RN 0.73 配 Xcode 16 更稳，别照抄 MusicFree 的 macos-26
+    env:
+      NO_FLIPPER: 1            # RNN 与 Flipper 冲突，必须关
+      USE_FRAMEWORKS: static   # RNN 7 iOS 强制要求，漏了必炸
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: c7ea485b7c4009fb708c043b4003269ddbe1b54f   # v1.9.4，别写 tag
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install JS deps
+        run: npm ci            # 依赖里有 3 个 github: fork，CI 能拉
+
+      - name: Install CocoaPods
+        run: |
+          sudo gem install cocoapods -v 1.15.2 --no-document
+          pod --version
+
+      - name: Pod install
+        working-directory: ios
+        run: pod install
+
+      - name: Build unsigned app
+        working-directory: ios
+        run: |
+          xcodebuild archive \
+            -workspace LxMusicMobile.xcworkspace \
+            -scheme LxMusicMobile \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/LxMusicMobile.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=NO
+
+      - name: Pack unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R ios/build/LxMusicMobile.xcarchive/Products/Applications/LxMusicMobile.app Payload/
+          zip -qr LXMusic-v1.9.4-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LXMusic-v1.9.4-unsigned
+          path: LXMusic-v1.9.4-unsigned.ipa
+          retention-days: 30
