@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# LX Music Mobile iOS 硬改补丁
+# LX Music Mobile iOS 硬改补丁 v2
 # 用法：在 fork 仓库根目录执行 bash apply-ios-patch.sh
 # 作用：
 #   1) 用 react-native-fs + pako 重写 src/utils/fs.ts，绕开只有 Android 实现的 react-native-file-system
 #   2) 用 crypto-js 重写 crypto.ts，让网易云/QQ/酷狗搜索签名可用
-#   3) 在 shim.js 注入 iOS 缺失的 5 个原生模块 stub
-#   4) 安装 crypto-js（不写入 package.json）
+#   3) 把缺失的 Android 原生模块封装改为纯 JS stub（关键：不再写 NativeModules，Hermes/iOS 禁止 set）
+#   4) shim.js 只保留 Buffer 注入
+#   5) 安装 crypto-js（不写入 package.json）
 set -euo pipefail
 
-echo "[patch] 1/4 重写 src/utils/fs.ts ..."
+echo "[patch] 1/5 重写 src/utils/fs.ts ..."
 cat > src/utils/fs.ts <<'FS_EOF'
 import RNFS from 'react-native-fs'
 import pako from 'pako'
@@ -121,7 +122,7 @@ export const downloadFile = (url: string, path: string, options: Omit<RNFS.Downl
 export const stopDownload = (jobId: number) => RNFS.stopDownload(jobId)
 FS_EOF
 
-echo "[patch] 2/4 重写 src/utils/nativeModules/crypto.ts ..."
+echo "[patch] 2/5 重写 src/utils/nativeModules/crypto.ts ..."
 cat > src/utils/nativeModules/crypto.ts <<'CRYPTO_EOF'
 import CryptoJS from 'crypto-js'
 
@@ -170,91 +171,126 @@ export const aesDecryptSync = (text: string, key: string, vi: string, mode: AES_
 
 export const hashSHA1 = async(text: any) => CryptoJS.SHA1(String(text)).toString(CryptoJS.enc.Hex)
 
-// 保持 KEY_PREFIX 引用，避免 TS 报未使用
 void KEY_PREFIX
 CRYPTO_EOF
 
-echo "[patch] 3/4 注入 iOS 原生模块 stub 到 shim.js ..."
+echo "[patch] 3/5 生成 iOS 原生模块 JS stub 工厂 ..."
+cat > src/utils/nativeModules/iosStub.ts <<'STUB_EOF'
+import { Dimensions } from 'react-native'
+
+export const noop = () => {}
+export const asyncNoop = async() => undefined
+export const asyncValue = <T>(value: T) => async(): Promise<T> => value
+
+const getWindowSize = async(): Promise<{ width: number, height: number }> => {
+  const { width, height } = Dimensions.get('window')
+  return { width, height }
+}
+
+// 关键：返回普通 JS 对象，不要写 NativeModules.xxx。
+// Hermes + iOS 的 NativeModules 是 HostObject，禁止 put 新属性。
+export const createIosStub = (extra: Record<string, any> = {}) => ({
+  addListener: (_eventType: string) => ({ remove: noop }),
+  removeListeners: (_count: number) => {},
+  getConstants: () => ({}),
+  getWindowSize,
+  ...extra,
+})
+STUB_EOF
+
+echo "[patch] 4/5 替换缺失原生模块的封装（不再写 NativeModules） ..."
+python3 - <<'PY_EOF'
+from pathlib import Path
+
+def replace(path, old, new):
+    p = Path(path)
+    s = p.read_text()
+    if old not in s:
+        raise SystemExit(f'[patch] 未找到待替换片段: {path}')
+    p.write_text(s.replace(old, new, 1))
+
+replace(
+    'src/utils/nativeModules/cache.ts',
+    "import { NativeModules } from 'react-native'\n\nconst { CacheModule } = NativeModules\n",
+    "import { createIosStub, asyncNoop, asyncValue } from './iosStub'\n\n"
+    "const CacheModule = createIosStub({\n"
+    "  getAppCacheSize: asyncValue(0),\n"
+    "  clearAppCache: asyncNoop,\n"
+    "})\n",
+)
+
+replace(
+    'src/utils/nativeModules/utils.ts',
+    "import { AppState, NativeEventEmitter, NativeModules } from 'react-native'\n\nconst { UtilsModule } = NativeModules\n",
+    "import { AppState, NativeEventEmitter } from 'react-native'\n"
+    "import { createIosStub, asyncNoop, asyncValue, noop } from './iosStub'\n\n"
+    "const UtilsModule = createIosStub({\n"
+    "  exitApp: noop,\n"
+    "  getSupportedAbis: asyncValue([] as string[]),\n"
+    "  installApk: asyncNoop,\n"
+    "  screenkeepAwake: noop,\n"
+    "  screenUnkeepAwake: noop,\n"
+    "  getWIFIIPV4Address: asyncValue(''),\n"
+    "  getDeviceName: asyncValue('iPhone'),\n"
+    "  isNotificationsEnabled: asyncValue(true),\n"
+    "  openNotificationPermissionActivity: asyncValue(true),\n"
+    "  shareText: asyncNoop,\n"
+    "  getSystemLocales: asyncValue('zh-CN'),\n"
+    "  listenWindowSizeChanged: noop,\n"
+    "  isIgnoringBatteryOptimization: asyncValue(true),\n"
+    "  requestIgnoreBatteryOptimization: asyncValue(true),\n"
+    "})\n",
+)
+
+replace(
+    'src/utils/nativeModules/userApi.ts',
+    "import { NativeEventEmitter, NativeModules } from 'react-native'\n\nconst { UserApiModule } = NativeModules\n",
+    "import { NativeEventEmitter } from 'react-native'\n"
+    "import { createIosStub, noop } from './iosStub'\n\n"
+    "const UserApiModule = createIosStub({\n"
+    "  loadScript: noop,\n"
+    "  sendAction: noop,\n"
+    "  destroy: noop,\n"
+    "})\n",
+)
+
+replace(
+    'src/utils/nativeModules/lyricDesktop.ts',
+    "import { NativeModules, NativeEventEmitter } from 'react-native'\n\nconst { LyricModule } = NativeModules\n",
+    "import { NativeEventEmitter } from 'react-native'\n"
+    "import { createIosStub, asyncNoop } from './iosStub'\n\n"
+    "const LyricModule = createIosStub({\n"
+    "  setSendLyricTextEvent: asyncNoop,\n"
+    "  showDesktopLyric: asyncNoop,\n"
+    "  hideDesktopLyric: asyncNoop,\n"
+    "  play: asyncNoop,\n"
+    "  pause: asyncNoop,\n"
+    "  setLyric: asyncNoop,\n"
+    "  setPlaybackRate: asyncNoop,\n"
+    "  toggleTranslation: asyncNoop,\n"
+    "  toggleRoma: asyncNoop,\n"
+    "  toggleLock: asyncNoop,\n"
+    "  setColor: asyncNoop,\n"
+    "  setAlpha: asyncNoop,\n"
+    "  setTextSize: asyncNoop,\n"
+    "  setShowToggleAnima: asyncNoop,\n"
+    "  setSingleLine: asyncNoop,\n"
+    "  setPosition: asyncNoop,\n"
+    "  setMaxLineNum: asyncNoop,\n"
+    "  setWidth: asyncNoop,\n"
+    "  setLyricTextPosition: asyncNoop,\n"
+    "  checkOverlayPermission: asyncNoop,\n"
+    "  openOverlayPermissionActivity: asyncNoop,\n"
+    "})\n",
+)
+PY_EOF
+
+echo '[patch] 原生模块封装已改为 JS stub'
+
+echo "[patch] 5/5 简化 shim.js 并安装 crypto-js ..."
 cat > shim.js <<'SHIM_EOF'
 global.Buffer = require('buffer').Buffer
-
-// iOS 硬改：lx-music-mobile 上游不支持 iOS，native 层为空，此处注入等价 JS stub
-if (require('react-native').Platform.OS === 'ios') {
-  const { NativeModules, Dimensions } = require('react-native')
-  const win = () => Dimensions.get('window')
-  const noop = () => {}
-  const asyncNoop = () => Promise.resolve()
-  const emitter = {
-    addListener: () => ({ remove: noop }),
-    removeListeners: noop,
-  }
-  const stub = (extra) => Object.assign({}, emitter, extra)
-
-  NativeModules.FileSystemModule = stub({
-    getConstants: () => ({
-      CacheDir: require('react-native-fs').CachesDirectoryPath,
-      DocumentDir: require('react-native-fs').DocumentDirectoryPath,
-      SDCardDir: require('react-native-fs').DocumentDirectoryPath,
-      MainBundleDir: require('react-native-fs').MainBundlePath,
-    }),
-  })
-
-  NativeModules.UtilsModule = stub({
-    exitApp: noop,
-    getSupportedAbis: async () => [],
-    installApk: asyncNoop,
-    screenkeepAwake: noop,
-    screenUnkeepAwake: noop,
-    getWIFIIPV4Address: async () => '',
-    getDeviceName: async () => 'iPhone',
-    isNotificationsEnabled: async () => true,
-    openNotificationPermissionActivity: async () => true,
-    shareText: asyncNoop,
-    getSystemLocales: async () => 'zh-CN',
-    getWindowSize: async () => ({ width: win().width, height: win().height }),
-    listenWindowSizeChanged: noop,
-    isIgnoringBatteryOptimization: async () => true,
-    requestIgnoreBatteryOptimization: async () => true,
-  })
-
-  NativeModules.CacheModule = stub({
-    getAppCacheSize: async () => 0,
-    clearAppCache: asyncNoop,
-  })
-
-  NativeModules.UserApiModule = stub({
-    loadScript: noop,
-    sendAction: noop,
-    destroy: noop,
-  })
-
-  NativeModules.LyricModule = stub({
-    setSendLyricTextEvent: asyncNoop,
-    showDesktopLyric: asyncNoop,
-    hideDesktopLyric: asyncNoop,
-    play: asyncNoop,
-    pause: asyncNoop,
-    setLyric: asyncNoop,
-    setPlaybackRate: asyncNoop,
-    toggleTranslation: asyncNoop,
-    toggleRoma: asyncNoop,
-    toggleLock: asyncNoop,
-    setColor: asyncNoop,
-    setAlpha: asyncNoop,
-    setTextSize: asyncNoop,
-    setShowToggleAnima: asyncNoop,
-    setSingleLine: asyncNoop,
-    setPosition: asyncNoop,
-    setMaxLineNum: asyncNoop,
-    setWidth: asyncNoop,
-    setLyricTextPosition: asyncNoop,
-    checkOverlayPermission: asyncNoop,
-    openOverlayPermissionActivity: asyncNoop,
-  })
-}
 SHIM_EOF
-
-echo "[patch] 4/4 安装 crypto-js ..."
 npm install crypto-js --no-save --no-audit --no-fund
 
 echo "[patch] 完成。下一步：cd ios && pod install，然后 xcodebuild archive。"
